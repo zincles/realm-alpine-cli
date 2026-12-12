@@ -10,7 +10,7 @@
 # ==========================================
 
 # --- 基础配置 ---
-sh_ver="3.3.0"
+sh_ver="3.3.1"
 REALM_VERSION="v2.9.6"
 REALM_ARCHIVE_BASE="https://zincles.github.io/realm-alpine-cli/realm"
 REALM_MANIFEST_BASE="https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/releases"
@@ -133,16 +133,15 @@ check_port_available() {
 }
 
 check_rule_exists() {
-    local port
-    # 使用 [:cntrl:] 字符类清理控制字符，xargs 去除前后空白
-    port=$(printf '%s' "$1" | tr -d '[:cntrl:]' | xargs 2>/dev/null)
-    if [ -f "$CONFIG_FILE" ]; then
-        if grep -qE "listen = \"(\\[::]:${port}|0\\.0\\.0\\.0:${port})\"" "$CONFIG_FILE"; then
-            echo -e "${RED}错误: 端口 ${port} 的规则已存在。${PLAIN}"
-            return 0
-        fi
+    grep -qsE "^listen = \"(\\[::\\]|0\\.0\\.0\\.0):${1}\"$" "$CONFIG_FILE"
+}
+
+default_listen_addr() {
+    if grep -qs . /proc/net/if_inet6; then
+        printf '%s\n' '[::]'
+    else
+        printf '%s\n' '0.0.0.0'
     fi
-    return 1
 }
 
 # --- 基础功能 ---
@@ -324,6 +323,7 @@ add_forward() {
             continue
         fi
         if check_rule_exists "$lp"; then
+            echo -e "${RED}错误: 端口 ${lp} 的规则已存在。${PLAIN}"
             ((attempt++)); [ $attempt -ge 2 ] && { echo -e "${RED}错误过多，返回主菜单${PLAIN}"; return; }
             continue
         fi
@@ -352,10 +352,12 @@ add_forward() {
         break
     done
 
+    local listen_addr
+    listen_addr=$(default_listen_addr)
     cat <<EOF >> "$CONFIG_FILE"
 
 [[endpoints]]
-listen = "[::]:$lp"
+listen = "$listen_addr:$lp"
 remote = "$rip:$rp"
 EOF
     restart_service
@@ -373,13 +375,14 @@ add_range_forward() {
     [ "$sp" -ge "$ep" ] && { echo -e "${RED}起始必须小于结束${PLAIN}"; return; }
 
     echo "生成中..."
-    local rp=$rbp
+    local rp=$rbp listen_addr
+    listen_addr=$(default_listen_addr)
     for ((p=$sp; p<=$ep; p++)); do
-        if ! grep -Fq "listen = \"[::]:$p\"" "$CONFIG_FILE"; then
+        if ! check_rule_exists "$p"; then
             cat <<EOF >> "$CONFIG_FILE"
 
 [[endpoints]]
-listen = "[::]:$p"
+listen = "$listen_addr:$p"
 remote = "$rip:$rp"
 EOF
         fi
@@ -452,14 +455,14 @@ cli_usage() {
 
 选项:
   --set-forward <规则>   设置转发规则，可重复指定多条
-  --listen-addr <地址>   本机监听地址，默认 [::]（双栈，兼顾 IPv4）
+  --listen-addr <地址>   本机监听地址，默认 [::]，本机无 IPv6 地址时为 0.0.0.0
   --no-restart           仅写配置，不启用/重启服务
   -h, --help             显示本帮助
 
 行为:
   - 端口不存在时新增规则
-  - 端口已存在且远程地址相同则跳过（可重复执行，幂等）
-  - 端口已存在但远程地址不同则替换该条规则
+  - 同一端口的规则可重复执行，远程地址变化时替换规则
+  - 显式指定监听地址时更新监听，无 IPv6 地址时自动调整已有的 [::] 监听
   - 默认自动 rc-update add realm default 并重启 realm 服务
 
 示例:
@@ -469,31 +472,35 @@ cli_usage() {
 EOF
 }
 
-# 取指定本机端口已配置的 remote（无匹配则无输出）
-cli_get_remote() {
+# 取指定本机端口的 listen 和 remote（以制表符分隔）
+cli_get_endpoint() {
     local port=$1
     [ -f "$CONFIG_FILE" ] || return 0
     awk -v p="$port" '
         function reset() { inblk = 0; hit = 0 }
         /^\[\[endpoints\]\]/ { reset(); inblk = 1; next }
         /^\[/ { reset(); next }
-        inblk && /^listen =/ { hit = ($0 ~ ("^listen = \"[^\"]*:" p "\"$")) ? 1 : 0 }
+        inblk && /^listen =/ {
+            hit = ($0 ~ ("^listen = \"[^\"]*:" p "\"$"))
+            listen = $0
+            sub(/^listen = "/, "", listen)
+            sub(/"$/, "", listen)
+        }
         inblk && hit && /^remote =/ {
             line = $0
             sub(/^remote = "/, "", line)
             sub(/"$/, "", line)
-            print line
+            print listen "\t" line
             exit
         }
     ' "$CONFIG_FILE"
 }
 
-# 删除指定本机端口所在的整个 [[endpoints]] 段，其余内容原样保留
-# 仅用 awk 实现（busybox cat 不支持 -s 等 GNU 专有选项）
-cli_remove_endpoint() {
-    local port=$1 tmp
-    tmp=$(mktemp) || return 1
-    awk -v p="$port" '
+# 更新指定端口的 listen，未提供新地址时移除该端口的 [[endpoints]] 段
+cli_update_endpoint() {
+    local port=$1 listen=${2:-} tmp
+    tmp=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    awk -v p="$port" -v listen="$listen" '
         # 延迟输出空行：仅在其后有内容时才输出，避免删除段落后留下多余空行
         function emit(line) {
             if (line == "") { pending++; return }
@@ -502,7 +509,7 @@ cli_remove_endpoint() {
         }
         function flush() {
             if (inblk) {
-                if (!hit) { n = split(buf, arr, "\n"); for (i = 1; i <= n; i++) emit(arr[i]) }
+                if (!hit || listen != "") { n = split(buf, arr, "\n"); for (i = 1; i <= n; i++) emit(arr[i]) }
                 buf = ""; hit = 0; inblk = 0
             }
         }
@@ -510,8 +517,11 @@ cli_remove_endpoint() {
         /^\[/ { flush(); emit($0); next }
         {
             if (inblk) {
+                if ($0 ~ ("^listen = \"[^\"]*:" p "\"$")) {
+                    hit = 1
+                    if (listen != "") $0 = "listen = \"" listen "\""
+                }
                 buf = buf $0 "\n"
-                if ($0 ~ ("^listen = \"[^\"]*:" p "\"$")) hit = 1
             } else {
                 emit($0)
             }
@@ -519,7 +529,7 @@ cli_remove_endpoint() {
         END { flush() }
     ' "$CONFIG_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
     [ -s "$tmp" ] || { rm -f "$tmp"; echo -e "${RED}错误: 处理配置后为空，已中止${PLAIN}"; return 1; }
-    mv "$tmp" "$CONFIG_FILE"
+    mv "$tmp" "$CONFIG_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 # 删除文件尾部空行（busybox 下无 tac，用 awk）
@@ -552,7 +562,8 @@ run_cli() {
         return
     fi
 
-    local listen_addr="[::]"
+    local listen_addr listen_addr_explicit=0
+    listen_addr=$(default_listen_addr)
     local do_restart=1
     local -a specs=()
 
@@ -565,9 +576,9 @@ run_cli() {
                 specs+=("${1#*=}"); shift ;;
             --listen-addr)
                 [ -z "${2:-}" ] && { echo -e "${RED}错误: --listen-addr 需要一个参数${PLAIN}"; return 1; }
-                listen_addr="$2"; shift 2 ;;
+                listen_addr="$2"; listen_addr_explicit=1; shift 2 ;;
             --listen-addr=*)
-                listen_addr="${1#*=}"; shift ;;
+                listen_addr="${1#*=}"; listen_addr_explicit=1; shift ;;
             --no-restart)
                 do_restart=0; shift ;;
             -h|--help)
@@ -612,27 +623,37 @@ run_cli() {
     init_env || return 1
 
     # 第二遍：应用规则（幂等：相同则跳过，不同则替换）
-    local i remote existing
+    local i listen remote existing_listen existing_remote
     for i in "${!lp_arr[@]}"; do
+        listen="${listen_addr}:${lp_arr[$i]}"
         remote="${rip_arr[$i]}:${rp_arr[$i]}"
-        existing=$(cli_get_remote "${lp_arr[$i]}")
+        IFS=$'\t' read -r existing_listen existing_remote <<< "$(cli_get_endpoint "${lp_arr[$i]}")"
 
-        if [ "$existing" = "$remote" ]; then
-            echo -e "${GREEN}规则已存在，跳过: ${listen_addr}:${lp_arr[$i]} -> ${remote}${PLAIN}"
+        if [ "$existing_remote" = "$remote" ]; then
+            # 保留已配置的监听地址。IPv4 环境中的旧 IPv6 通配监听需调整。
+            if [ "$listen_addr_explicit" -eq 0 ] &&
+                [[ "$listen_addr" == '[::]' || "$existing_listen" != '[::]:'* ]]; then
+                listen="$existing_listen"
+            fi
+            if [ "$existing_listen" = "$listen" ]; then
+                echo -e "${GREEN}规则已存在，跳过: ${listen} -> ${remote}${PLAIN}"
+            else
+                cli_update_endpoint "${lp_arr[$i]}" "$listen" || { echo -e "${RED}错误: 更新监听地址失败${PLAIN}"; return 1; }
+                echo -e "${GREEN}已更新监听: ${existing_listen} -> ${listen}${PLAIN}"
+            fi
             continue
         fi
 
-        if [ -n "$existing" ]; then
-            echo -e "${YELLOW}替换规则: ${listen_addr}:${lp_arr[$i]} -> ${remote}（原 ${existing}）${PLAIN}"
-            cli_remove_endpoint "${lp_arr[$i]}" || { echo -e "${RED}错误: 更新配置失败${PLAIN}"; return 1; }
+        if [ -n "$existing_remote" ]; then
+            echo -e "${YELLOW}替换规则: ${listen} -> ${remote}（原 ${existing_remote}）${PLAIN}"
+            cli_update_endpoint "${lp_arr[$i]}" || { echo -e "${RED}错误: 更新配置失败${PLAIN}"; return 1; }
         else
-            echo -e "${GREEN}添加规则: ${listen_addr}:${lp_arr[$i]} -> ${remote}${PLAIN}"
+            echo -e "${GREEN}添加规则: ${listen} -> ${remote}${PLAIN}"
         fi
 
         # 去掉尾部空行后统一以 "\n[[endpoints]]" 追加，保证段间恰好一个空行
         cli_trim_trailing_blanks || { echo -e "${RED}错误: 写入配置失败${PLAIN}"; return 1; }
-        printf '\n[[endpoints]]\nlisten = "%s:%s"\nremote = "%s:%s"\n' \
-            "$listen_addr" "${lp_arr[$i]}" "${rip_arr[$i]}" "${rp_arr[$i]}" >> "$CONFIG_FILE" \
+        printf '\n[[endpoints]]\nlisten = "%s"\nremote = "%s"\n' "$listen" "$remote" \
             || { echo -e "${RED}错误: 写入配置失败${PLAIN}"; return 1; }
     done
 
