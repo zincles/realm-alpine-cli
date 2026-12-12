@@ -1,0 +1,55 @@
+name: Publish Realm packages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-realm.yml
+      - releases/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: realm-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download and verify upstream packages
+        shell: bash
+        run: |
+          for manifest in "$GITHUB_WORKSPACE"/releases/*/SHA256SUMS; do
+            version=$(basename "$(dirname "$manifest")")
+            output="site/realm/$version"
+            mkdir -p "$output"
+            (
+              cd "$output"
+              while read -r _ filename; do
+                curl -fsSL --output "$filename" \
+                  "https://github.com/zhboner/realm/releases/download/$version/$filename"
+              done < "$manifest"
+              sha256sum --strict -c "$manifest"
+            )
+          done
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publish packages to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
