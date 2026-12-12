@@ -1,16 +1,19 @@
 #!/bin/bash
 
 # ==========================================
-# Realm 一键转发脚本 v3.2.6 (Alpine-only fork)
+# Realm 一键转发脚本 (Alpine-only fork)
 # 基于 wcwq98/realm 原版脚本裁剪:
 # 1. 仅保留 Alpine Linux / OpenRC 支持
 # 2. 移除 Debian / Ubuntu / CentOS 的 apt / yum 与 systemd 分支
 # 3. 移除 Web 面板相关功能
-# 4. Realm 安装与配置初始化逻辑与原版保持一致
+# 4. 使用官方 musl 安装包，支持纯 IPv6 主机下载
 # ==========================================
 
 # --- 基础配置 ---
-sh_ver="3.2.6"
+sh_ver="3.3.0"
+REALM_VERSION="v2.9.6"
+REALM_ARCHIVE_BASE="https://zincles.github.io/realm-alpine-cli/realm"
+REALM_MANIFEST_BASE="https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/releases"
 
 # 颜色定义
 RED="\033[31m"
@@ -29,10 +32,6 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-is_alpine() {
-    [ -f /etc/alpine-release ]
-}
-
 detect_init_system() {
     if [ -n "${REALM_INIT_SYSTEM:-}" ]; then
         echo "$REALM_INIT_SYSTEM"
@@ -47,24 +46,6 @@ detect_package_manager() {
         return
     fi
     echo "apk"
-}
-
-is_musl_system() {
-    is_alpine || { command_exists ldd && ldd --version 2>&1 | grep -qi musl; }
-}
-
-select_realm_filename() {
-    local arch=${1:-$(uname -m)}
-    local libc=${REALM_LIBC:-gnu}
-    if [ -z "${REALM_LIBC:-}" ] && is_musl_system; then
-        libc="musl"
-    fi
-
-    case "$arch" in
-        x86_64) echo "realm-x86_64-unknown-linux-${libc}.tar.gz" ;;
-        aarch64|arm64) echo "realm-aarch64-unknown-linux-${libc}.tar.gz" ;;
-        *) return 1 ;;
-    esac
 }
 
 service_action() {
@@ -167,9 +148,10 @@ check_rule_exists() {
 # --- 基础功能 ---
 
 init_env() {
-    mkdir -p "$REALM_DIR"
-    mkdir -p "$CONFIG_DIR"
-    [ ! -f "$CONFIG_FILE" ] && write_config_header
+    mkdir -p "$REALM_DIR" "$CONFIG_DIR" || return 1
+    if [ ! -f "$CONFIG_FILE" ]; then
+        write_config_header
+    fi
 }
 
 write_config_header() {
@@ -202,7 +184,6 @@ check_dependencies() {
     require_command_package bash bash
     require_command_package wget wget
     require_command_package tar tar
-    require_command_package sed sed
     require_command_package grep grep
     require_command_package curl curl
     require_command_package ss iproute2
@@ -226,7 +207,7 @@ set_service_file_permissions() {
 write_realm_service() {
     case "$(detect_init_system)" in
         openrc)
-            cat <<EOF > "$REALM_OPENRC_SERVICE_FILE"
+            cat <<EOF > "$REALM_OPENRC_SERVICE_FILE" || return 1
 #!/sbin/openrc-run
 name="Realm Forwarding Service"
 description="Realm Forwarding Service"
@@ -252,27 +233,62 @@ EOF
     esac
 }
 
-install_realm() {
-    echo -e "${GREEN}> 部署 Realm...${PLAIN}"
-    check_dependencies; init_env
-    local version=$(curl -s https://api.github.com/repos/zhboner/realm/releases/latest | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    [ -z "$version" ] && version="v2.6.0"
+install_realm_binary() (
+    local arch filename temp_dir
+    local -a curl_options=(-fsSL --connect-timeout 15 --max-time 120)
+    arch=$(uname -m)
+    case "$arch" in
+        x86_64) filename="realm-x86_64-unknown-linux-musl.tar.gz" ;;
+        aarch64|arm64) filename="realm-aarch64-unknown-linux-musl.tar.gz" ;;
+        *)
+            echo -e "${RED}不支持架构: $arch${PLAIN}" >&2
+            return 1
+            ;;
+    esac
 
-    local arch=$(uname -m)
-    local filename
-    if ! filename=$(select_realm_filename "$arch"); then
-        echo -e "${RED}不支持架构: $arch${PLAIN}"
+    if ! command_exists curl || ! command_exists update-ca-certificates; then
+        apk add --no-cache curl ca-certificates || return 1
+    fi
+
+    mkdir -p "$REALM_DIR" || return 1
+    temp_dir=$(mktemp -d "$REALM_DIR/.install.XXXXXX") || return 1
+    trap 'rm -rf -- "$temp_dir"' EXIT
+    cd "$temp_dir" || return 1
+
+    if ! curl "${curl_options[@]}" -o SHA256SUMS "$REALM_MANIFEST_BASE/$REALM_VERSION/SHA256SUMS" ||
+       ! curl "${curl_options[@]}" -o "$filename" "$REALM_ARCHIVE_BASE/$REALM_VERSION/$filename"; then
+        echo -e "${RED}下载 Realm $REALM_VERSION 失败: $filename${PLAIN}" >&2
         return 1
     fi
 
-    wget -O "/tmp/realm.tar.gz" "https://github.com/zhboner/realm/releases/download/${version}/${filename}" || { echo -e "${RED}下载失败${PLAIN}"; return 1; }
-    tar -xvf /tmp/realm.tar.gz -C "$REALM_DIR" && rm -f /tmp/realm.tar.gz
-    chmod +x "$REALM_BIN"
+    if ! awk -v name="$filename" '$2 == name { print; found = 1 } END { exit !found }' SHA256SUMS > checksum ||
+       ! sha256sum -c checksum; then
+        echo -e "${RED}Realm 安装包校验失败: $filename${PLAIN}" >&2
+        return 1
+    fi
 
+    if ! tar -xzf "$filename" realm || ! chmod 0755 realm || ! mv -f realm "$REALM_BIN"; then
+        echo -e "${RED}解压或安装 Realm 失败: $filename${PLAIN}" >&2
+        return 1
+    fi
+    echo -e "${GREEN}已安装 Realm $REALM_VERSION${PLAIN}"
+)
+
+activate_realm_service() {
+    if service_enable realm && service_restart realm && service_is_active realm; then
+        return 0
+    fi
+    echo -e "${RED}Realm 服务启用或启动失败，请检查: rc-service realm status${PLAIN}" >&2
+    return 1
+}
+
+install_realm() {
+    echo -e "${GREEN}> 部署 Realm...${PLAIN}"
+    check_dependencies || return 1
+    init_env || return 1
+    install_realm_binary || return 1
     write_realm_service || return 1
-    service_daemon_reload
-    service_enable realm
-    service_restart realm
+    activate_realm_service || return 1
     echo -e "${GREEN}安装完成${PLAIN}"
 }
 
@@ -427,6 +443,7 @@ cli_usage() {
 用法:
   realm.sh                                     进入交互菜单
   realm.sh --set-forward <规则> [选项]          非交互式设置转发
+  realm.sh --install-binary                    安装固定版本的 Realm 二进制，适用于容器
 
 规则格式: <本机端口>:<远程IP或域名>:<远程端口>
   443:1.2.3.4:8443          转发本机 443 到 1.2.3.4 的 8443
@@ -530,6 +547,11 @@ cli_validate_listen_addr() {
 }
 
 run_cli() {
+    if [ "$#" -eq 1 ] && [ "$1" = "--install-binary" ]; then
+        install_realm_binary
+        return
+    fi
+
     local listen_addr="[::]"
     local do_restart=1
     local -a specs=()
@@ -587,7 +609,7 @@ run_cli() {
         rp_arr+=("$rp")
     done
 
-    init_env
+    init_env || return 1
 
     # 第二遍：应用规则（幂等：相同则跳过，不同则替换）
     local i remote existing
@@ -619,21 +641,18 @@ run_cli() {
         return 0
     fi
 
+    if [ ! -x "$REALM_BIN" ] || [ ! -x "$REALM_OPENRC_SERVICE_FILE" ]; then
+        check_dependencies || return 1
+    fi
     if [ ! -x "$REALM_BIN" ]; then
         echo -e "${YELLOW}未检测到 realm 二进制，先执行安装...${PLAIN}"
-        install_realm || return 1
-    else
-        service_enable realm
-        service_restart realm
+        install_realm_binary || return 1
     fi
-
-    if service_is_active realm; then
-        echo -e "${GREEN}服务已启用并重启${PLAIN}"
-        return 0
+    if [ ! -x "$REALM_OPENRC_SERVICE_FILE" ]; then
+        write_realm_service || return 1
     fi
-
-    echo -e "${RED}服务未运行，请检查: rc-service realm status${PLAIN}"
-    return 1
+    activate_realm_service || return 1
+    echo -e "${GREEN}服务已启用并重启${PLAIN}"
 }
 
 # --- 脚本更新 ---
@@ -672,7 +691,8 @@ show_menu() {
 }
 
 main() {
-    check_dependencies; init_env
+    check_dependencies || return 1
+    init_env || return 1
     while true; do
         show_menu
         read -p "选择 [0-10]: " opt

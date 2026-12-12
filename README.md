@@ -8,7 +8,7 @@
 
 ```sh
 mkdir -p ./realm-data/{bin,cfg}
-curl -L https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh -o realm.sh
+curl -fsSL https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh -o realm.sh
 ```
 
 创建 `entrypoint.sh`：
@@ -16,11 +16,11 @@ curl -L https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh
 ```sh
 #!/bin/sh
 if ! command -v bash >/dev/null 2>&1; then
-  apk add --no-cache bash curl >/dev/null 2>&1 || true
+  apk add --no-cache bash curl || exit 1
 fi
 
 if [ ! -x /root/realm/realm ]; then
-  bash -c 'REALM_TESTING=1 . /realm.sh; install_realm' >/dev/null 2>&1 || true
+  bash /realm.sh --install-binary || exit 1
 fi
 
 bash /realm.sh --set-forward "${FORWARD:-443:1.2.3.4:8443}" --no-restart || exit 1
@@ -55,13 +55,15 @@ podman run -d --name realm \
 ## 部署：Alpine 裸机 / 虚拟机
 
 ```sh
-apk add --no-cache bash curl
-curl -L https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh -o realm.sh
-chmod +x realm.sh
-bash ./realm.sh
+apk add --no-cache bash curl &&
+  curl -fsSL https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh -o realm.sh &&
+  chmod +x realm.sh &&
+  bash ./realm.sh
 ```
 
 无参数运行时进入交互菜单，选 `1` 安装、选 `3` 添加规则。脚本会自动 `rc-update add realm default`，重启后由 OpenRC 拉起 realm。
+
+脚本通过支持 IPv6 的 GitHub Pages 下载固定版本的官方 Realm musl 安装包，支持 `x86_64` 和 `aarch64`，安装前校验 SHA-256。已有安装可通过菜单 `1` 更新到脚本指定的版本。
 
 ## 命令行参数
 
@@ -71,6 +73,7 @@ bash ./realm.sh
 ./realm.sh --set-forward 443:1.2.3.4:8443 --no-restart       # 仅写配置
 ./realm.sh --set-forward 443:1.2.3.4:8443 --listen-addr 0.0.0.0
 ./realm.sh --set-forward 8443:[2001:db8::1]:443              # IPv6 远程需加方括号
+./realm.sh --install-binary                               # 仅安装或更新二进制
 ```
 
 | 选项 | 说明 |
@@ -78,6 +81,7 @@ bash ./realm.sh
 | `--set-forward <本机端口>:<远程IP或域名>:<远程端口>` | 设置转发，可重复指定 |
 | `--listen-addr <地址>` | 监听地址，默认 `[::]` |
 | `--no-restart` | 仅写配置，不启用/重启服务 |
+| `--install-binary` | 安装或更新二进制，不写转发配置或启动服务，可单独使用 |
 | `-h`, `--help` | 显示帮助 |
 
 - 同端口同远程 → 跳过（幂等，可反复执行）；同端口不同远程 → 替换
@@ -104,3 +108,7 @@ remote = "1.2.3.4:8443"
 ```
 
 更多参数（`balance`、`through`、`interface`、`extra_remotes` 等）见 [Realm 官方文档](https://github.com/zhboner/realm)。
+
+## 更新 Realm 版本
+
+在 `releases/<版本>/SHA256SUMS` 添加对应的两个官方 musl 安装包的 SHA-256，保留仍在使用的旧版本目录。推送后，`Publish Realm packages` 工作流会校验并发布安装包。确认发布成功后，再更新 `realm.sh` 中的 `REALM_VERSION` 和脚本版本。
