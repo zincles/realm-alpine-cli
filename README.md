@@ -58,10 +58,10 @@ podman run -d --name realm \
 apk add --no-cache bash curl &&
   curl -fsSL https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/realm.sh -o realm.sh &&
   chmod +x realm.sh &&
-  bash ./realm.sh
+  ./realm.sh --set-forward '443:192.0.2.10:8443'
 ```
 
-无参数运行时进入交互菜单，选 `1` 安装、选 `3` 添加规则。脚本会自动 `rc-update add realm default`，重启后由 OpenRC 拉起 realm。
+把示例规则中的端口和目标换成实际值。无参数运行时进入交互菜单，选 `1` 安装、选 `3` 添加规则。裸机使用 OpenRC 管理并自动启动 Realm。
 
 脚本通过支持 IPv6 的 GitHub Pages 下载固定版本的官方 Realm musl 安装包，支持 `x86_64` 和 `aarch64`，安装前校验 SHA-256。已有安装可通过菜单 `1` 更新到脚本指定的版本。
 
@@ -70,15 +70,16 @@ apk add --no-cache bash curl &&
 ```sh
 ./realm.sh --set-forward 443:1.2.3.4:8443                    # 自动启用并重启
 ./realm.sh --set-forward 80:example.com:8080 --set-forward 443:1.2.3.4:8443
+./realm.sh --set-forward 80:example.com:8080 '443:[2001:db8::1]:8443'
 ./realm.sh --set-forward 443:1.2.3.4:8443 --no-restart       # 仅写配置
 ./realm.sh --set-forward 443:1.2.3.4:8443 --listen-addr 0.0.0.0
-./realm.sh --set-forward 8443:[2001:db8::1]:443              # IPv6 远程需加方括号
+./realm.sh --set-forward '8443:[2001:db8::1]:443'            # IPv6 远程地址用方括号
 ./realm.sh --install-binary                               # 仅安装或更新二进制
 ```
 
 | 选项 | 说明 |
 | --- | --- |
-| `--set-forward <本机端口>:<远程IP或域名>:<远程端口>` | 设置转发，可重复指定 |
+| `--set-forward <本机端口>:<远程IP或域名>:<远程端口>` | 后面可接多条规则，也可重复使用该选项 |
 | `--listen-addr <地址>` | 本机监听地址，默认 `[::]`，本机无 IPv6 地址时为 `0.0.0.0` |
 | `--no-restart` | 仅写配置，不启用/重启服务 |
 | `--install-binary` | 安装或更新二进制，不写转发配置或启动服务，可单独使用 |

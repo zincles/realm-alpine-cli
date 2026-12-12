@@ -10,7 +10,7 @@
 # ==========================================
 
 # --- 基础配置 ---
-sh_ver="3.3.1"
+sh_ver="3.3.2"
 REALM_VERSION="v2.9.6"
 REALM_ARCHIVE_BASE="https://zincles.github.io/realm-alpine-cli/realm"
 REALM_MANIFEST_BASE="https://raw.githubusercontent.com/zincles/realm-alpine-cli/main/releases"
@@ -445,7 +445,7 @@ cli_usage() {
     cat <<EOF
 用法:
   realm.sh                                     进入交互菜单
-  realm.sh --set-forward <规则> [选项]          非交互式设置转发
+  realm.sh --set-forward <规则> [规则 ...] [选项]  非交互式设置转发
   realm.sh --install-binary                    安装固定版本的 Realm 二进制，适用于容器
 
 规则格式: <本机端口>:<远程IP或域名>:<远程端口>
@@ -454,7 +454,7 @@ cli_usage() {
   443:[2001:db8::1]:8443    IPv6 远程地址需加方括号
 
 选项:
-  --set-forward <规则>   设置转发规则，可重复指定多条
+  --set-forward <规则>   设置一条或多条转发规则，选项也可重复指定
   --listen-addr <地址>   本机监听地址，默认 [::]，本机无 IPv6 地址时为 0.0.0.0
   --no-restart           仅写配置，不启用/重启服务
   -h, --help             显示本帮助
@@ -467,7 +467,7 @@ cli_usage() {
 
 示例:
   realm.sh --set-forward 443:1.2.3.4:8443
-  realm.sh --set-forward 80:example.com:8080 --set-forward 443:1.2.3.4:8443
+  realm.sh --set-forward 80:example.com:8080 '443:[2001:db8::1]:8443'
   realm.sh --set-forward 443:1.2.3.4:8443 --no-restart
 EOF
 }
@@ -566,14 +566,27 @@ run_cli() {
     listen_addr=$(default_listen_addr)
     local do_restart=1
     local -a specs=()
-
+    local spec
     while [ $# -gt 0 ]; do
         case "$1" in
-            --set-forward)
-                [ -z "${2:-}" ] && { echo -e "${RED}错误: --set-forward 需要一个参数${PLAIN}"; return 1; }
-                specs+=("$2"); shift 2 ;;
-            --set-forward=*)
-                specs+=("${1#*=}"); shift ;;
+            --set-forward|--set-forward=*)
+                if [[ "$1" == --set-forward ]]; then
+                    shift
+                    spec="${1:-}"
+                else
+                    spec="${1#*=}"
+                fi
+                if [[ -z "$spec" || "$spec" == -* ]]; then
+                    echo -e "${RED}错误: --set-forward 需要至少一条转发规则${PLAIN}" >&2
+                    return 1
+                fi
+                specs+=("$spec")
+                shift
+                while [ "$#" -gt 0 ] && [[ "$1" != -* ]]; do
+                    specs+=("$1")
+                    shift
+                done
+                ;;
             --listen-addr)
                 [ -z "${2:-}" ] && { echo -e "${RED}错误: --listen-addr 需要一个参数${PLAIN}"; return 1; }
                 listen_addr="$2"; listen_addr_explicit=1; shift 2 ;;
@@ -602,7 +615,7 @@ run_cli() {
     # 注意: validate_port / validate_ip 内部也用 [[ =~ ]]，会覆盖 BASH_REMATCH，
     # 因此必须先把捕获组存入局部变量再校验。
     local -a lp_arr=() rip_arr=() rp_arr=()
-    local spec lp rip rp
+    local lp rip rp
     for spec in "${specs[@]}"; do
         if [[ ! "$spec" =~ ^([0-9]+):(\[[0-9a-fA-F:]+\]|[^:]+):([0-9]+)$ ]]; then
             echo -e "${RED}错误: 规则格式无效: $spec${PLAIN}"
@@ -735,11 +748,12 @@ main() {
     done
 }
 
-# 有参数时走非交互式命令行模式，无参数时保持原有交互菜单行为
-if [ "${REALM_TESTING:-0}" != "1" ]; then
-    if [ $# -gt 0 ]; then
-        run_cli "$@"
-        exit $?
-    fi
-    main
+# 直接执行时总是派发参数，保留测试通过 source 加载函数的入口。
+if [[ "${BASH_SOURCE[0]}" != "$0" && "${REALM_TESTING:-0}" == 1 ]]; then
+    return 0
 fi
+if [ "$#" -gt 0 ]; then
+    run_cli "$@"
+    exit $?
+fi
+main
